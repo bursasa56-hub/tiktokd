@@ -28,6 +28,9 @@ class DownloadError(Exception):
     pass
 
 
+DOWNLOAD_TIMEOUT = 600  # общий таймаут скачивания одного видео, сек
+
+
 @dataclass
 class DownloadResult:
     kind: str  # "video" | "photos"
@@ -89,6 +92,7 @@ def _ydl_opts(outtmpl: str) -> dict:
         "no_warnings": True,
         "retries": 3,
         "fragment_retries": 3,
+        "socket_timeout": 30,
         "concurrent_fragment_downloads": 3,
         "merge_output_format": "mp4",
         "restrictfilenames": True,
@@ -137,6 +141,14 @@ def _human_error(raw: str) -> str:
     return "Не удалось скачать видео. Проверьте ссылку и попробуйте ещё раз."
 
 
+def _cleanup_partials(dest_dir: Path, job_id: str) -> None:
+    for leftover in dest_dir.glob(f"{job_id}*"):
+        try:
+            leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _download_sync(url: str, dest_dir: Path) -> tuple[DownloadResult, list[str]]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
@@ -154,6 +166,7 @@ def _download_sync(url: str, dest_dir: Path) -> tuple[DownloadResult, list[str]]
                 info = entries[0]
             filename = ydl.prepare_filename(info)
     except yt_dlp.utils.DownloadError as exc:
+        _cleanup_partials(dest_dir, job_id)
         raise DownloadError(_human_error(str(exc))) from exc
 
     title = (info.get("title") or "video").strip() or "video"
@@ -318,7 +331,15 @@ async def download_video(url: str) -> DownloadResult:
     if "tiktok" in url.lower():
         return await _fetch_tiktok(url, DOWNLOAD_DIR)
 
-    result, photo_urls = await asyncio.to_thread(_download_sync, url, DOWNLOAD_DIR)
+    try:
+        result, photo_urls = await asyncio.wait_for(
+            asyncio.to_thread(_download_sync, url, DOWNLOAD_DIR),
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+    except asyncio.TimeoutError as exc:
+        raise DownloadError(
+            "Скачивание шло слишком долго и было прервано по таймауту. Попробуй другое видео."
+        ) from exc
     if result.kind == "photos" and photo_urls:
         photos = await _download_photos(photo_urls, DOWNLOAD_DIR)
         if not photos:

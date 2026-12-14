@@ -17,6 +17,7 @@ from aiogram.types import (
 from app import db, keyboards
 from app.downloader import (
     DownloadError,
+    DownloadResult,
     download_video,
     extract_url,
     is_supported_url,
@@ -27,6 +28,7 @@ router = Router()
 log = logging.getLogger(__name__)
 busy_users: set[int] = set()
 busy_lock = asyncio.Lock()
+active_tasks: dict[int, asyncio.Task] = {}
 
 
 HELP_TEXT = (
@@ -127,6 +129,83 @@ async def my_chat_member(update: ChatMemberUpdated) -> None:
         await db.remove_broadcast_chat(chat.id)
 
 
+async def _edit_status(status: Message, text: str) -> None:
+    try:
+        await status.edit_text(text, reply_markup=None)
+    except Exception:
+        pass
+
+
+async def _send_result(message: Message, status: Message, result: DownloadResult) -> None:
+    bot_username = (await message.bot.get_me()).username
+    credit_line = f"\n\nСкачено через: @{bot_username}"
+    if result.kind == "photos" and result.photos:
+        media = [
+            InputMediaPhoto(media=FSInputFile(photo))
+            for photo in result.photos[:10]
+        ]
+        if media:
+            media[0].caption = (
+                f"{result.source}: {escape(result.title)}{credit_line}"
+            )
+        await message.answer_media_group(media=media)
+    elif result.kind == "video" and result.path:
+        caption = f"{result.source}: {escape(result.title)}{credit_line}"
+        filename = f"{result.source}.mp4"
+        try:
+            await message.answer_video(
+                video=FSInputFile(result.path, filename=filename),
+                caption=caption,
+                supports_streaming=True,
+            )
+        except Exception:
+            await message.answer_document(
+                document=FSInputFile(result.path, filename=filename),
+                caption=caption,
+            )
+    else:
+        raise DownloadError("Не удалось получить контент по ссылке.")
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
+async def _process_download(message: Message, status: Message, url: str) -> None:
+    try:
+        result = await download_video(url)
+        try:
+            await _send_result(message, status, result)
+        finally:
+            result.cleanup()
+    except asyncio.CancelledError:
+        raise
+    except DownloadError as exc:
+        await _edit_status(status, str(exc))
+    except Exception:
+        log.exception("Failed to process url %s", url)
+        await _edit_status(status, "Не получилось отправить контент. Попробуй другую ссылку.")
+
+
+@router.callback_query(F.data == "dl:cancel")
+async def cancel_download(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    task = active_tasks.get(user_id)
+    if task is None or task.done():
+        await callback.answer("Активной загрузки нет.")
+        return
+    task.cancel()
+    await callback.answer("Отменяю загрузку…")
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(
+                "❌ Загрузка отменена. Пришли новую ссылку, когда будешь готов.",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+
 @router.message(F.text)
 async def handle_link(message: Message) -> None:
     user = message.from_user
@@ -151,51 +230,24 @@ async def handle_link(message: Message) -> None:
 
     async with busy_lock:
         if user.id in busy_users:
-            await message.answer("Подожди, предыдущее видео ещё качается.")
+            await message.answer(
+                "Подожди, предыдущее видео ещё качается. "
+                "Его можно отменить кнопкой «❌ Отменить загрузку» под сообщением о скачивании."
+            )
             return
         busy_users.add(user.id)
 
-    status = await message.answer("Скачиваю, это может занять минуту…")
+    status = await message.answer(
+        "Скачиваю, это может занять минуту…",
+        reply_markup=keyboards.cancel_download_keyboard(),
+    )
+    process_task = asyncio.create_task(_process_download(message, status, url))
+    active_tasks[user.id] = process_task
     try:
-        result = await download_video(url)
-        try:
-            bot_username = (await message.bot.get_me()).username
-            credit_line = f"\n\nСкачено через: @{bot_username}"
-            if result.kind == "photos" and result.photos:
-                media = [
-                    InputMediaPhoto(media=FSInputFile(photo))
-                    for photo in result.photos[:10]
-                ]
-                if media:
-                    media[0].caption = (
-                        f"{result.source}: {escape(result.title)}{credit_line}"
-                    )
-                await message.answer_media_group(media=media)
-                await status.delete()
-            elif result.kind == "video" and result.path:
-                caption = f"{result.source}: {escape(result.title)}{credit_line}"
-                filename = f"{result.source}.mp4"
-                try:
-                    await message.answer_video(
-                        video=FSInputFile(result.path, filename=filename),
-                        caption=caption,
-                        supports_streaming=True,
-                    )
-                except Exception:
-                    await message.answer_document(
-                        document=FSInputFile(result.path, filename=filename),
-                        caption=caption,
-                    )
-                await status.delete()
-            else:
-                await status.edit_text("Не удалось получить контент по ссылке.")
-        finally:
-            result.cleanup()
-    except DownloadError as exc:
-        await status.edit_text(str(exc))
-    except Exception:
-        log.exception("Failed to process url %s", url)
-        await status.edit_text("Не получилось отправить контент. Попробуй другую ссылку.")
+        await process_task
+    except asyncio.CancelledError:
+        log.info("Download cancelled by user %s", user.id)
     finally:
+        active_tasks.pop(user.id, None)
         async with busy_lock:
             busy_users.discard(user.id)
